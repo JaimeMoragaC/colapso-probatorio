@@ -23,7 +23,7 @@ if not DISCO_CASOS_RAIZ.exists():
 
 def escanear_disco_a_json():
     print(f"⚡ Escaneando árbol real en disco: {DISCO_CASOS_RAIZ}")
-    
+
     estructura_clientes = []
     total_archivos = 0
 
@@ -33,9 +33,9 @@ def escanear_disco_a_json():
 
     # Iterar por carpetas de Cliente (Nivel A)
     for carpeta_cliente in sorted(DISCO_CASOS_RAIZ.iterdir()):
-        if not carpeta_cliente.is_dir() or carpeta_cliente.name.startswith('.'):
+        if not carpeta_cliente.is_dir() or carpeta_cliente.is_symlink() or carpeta_cliente.name.startswith('.'):
             continue
-        
+
         nombre_cliente_dir = carpeta_cliente.name
         # Extraer RUT si viene en formato [RUT] Nombre
         rut = "Sin RUT"
@@ -56,8 +56,8 @@ def escanear_disco_a_json():
 
         # Iterar dentro del cliente (Causas Nivel B o Bandeja General Nivel C)
         for sub_dir in sorted(carpeta_cliente.iterdir()):
-            if not sub_dir.is_dir() or sub_dir.name.startswith('.'):
-                if sub_dir.is_file() and not sub_dir.name.startswith('.'):
+            if not sub_dir.is_dir() or sub_dir.is_symlink() or sub_dir.name.startswith('.'):
+                if sub_dir.is_file() and not sub_dir.is_symlink() and not sub_dir.name.startswith('.'):
                     # Archivos sueltos directamente bajo cliente
                     datos_cliente["documentosGenerales"].append({
                         "name": sub_dir.name,
@@ -68,11 +68,11 @@ def escanear_disco_a_json():
                 continue
 
             nombre_sub = sub_dir.name
-            
+
             # Si es la bandeja general de documentos sin rol
             if "General" in nombre_sub or "Sin_Rol" in nombre_sub or "Sin Rol" in nombre_sub:
                 for archivo in sorted(sub_dir.iterdir()):
-                    if archivo.is_file() and not archivo.name.startswith('.'):
+                    if archivo.is_file() and not archivo.is_symlink() and not archivo.name.startswith('.'):
                         datos_cliente["documentosGenerales"].append({
                             "name": archivo.name,
                             "size": f"{round(archivo.stat().st_size / 1024, 1)} KB",
@@ -99,29 +99,33 @@ def escanear_disco_a_json():
 
                 # Categorías procesales dentro del expediente
                 for cat_dir in sorted(sub_dir.iterdir()):
-                    if cat_dir.is_dir() and not cat_dir.name.startswith('.'):
+                    if cat_dir.is_dir() and not cat_dir.is_symlink() and not cat_dir.name.startswith('.'):
                         cat_items = []
                         for f in sorted(cat_dir.iterdir()):
-                            if f.is_file() and not f.name.startswith('.'):
+                            if f.is_file() and not f.is_symlink() and not f.name.startswith('.'):
                                 cat_items.append({
                                     "name": f.name,
                                     "size": f"{round(f.stat().st_size / 1024, 1)} KB",
                                     "path": str(f)
                                 })
                                 total_archivos += 1
-                        
+
                         if cat_items:
                             datos_causa["categorias"].append({
                                 "nombre": cat_dir.name,
                                 "archivos": cat_items
                             })
                             datos_causa["totalArchivos"] += len(cat_items)
-                    elif cat_dir.is_file() and not cat_dir.name.startswith('.'):
+                    elif cat_dir.is_file() and not cat_dir.is_symlink() and not cat_dir.name.startswith('.'):
                         # Archivo directamente bajo la causa sin categoría
-                        if not any(c["nombre"] == "00_General_Expediente" for c in datos_causa["categorias"]):
-                            datos_causa["categorias"].append({"nombre": "00_General_Expediente", "archivos": []})
-                        
-                        datos_causa["categorias"][0]["archivos"].append({
+                        categoria_general = next(
+                            (c for c in datos_causa["categorias"] if c["nombre"] == "00_General_Expediente"), None
+                        )
+                        if categoria_general is None:
+                            categoria_general = {"nombre": "00_General_Expediente", "archivos": []}
+                            datos_causa["categorias"].append(categoria_general)
+
+                        categoria_general["archivos"].append({
                             "name": cat_dir.name,
                             "size": f"{round(cat_dir.stat().st_size / 1024, 1)} KB",
                             "path": str(cat_dir)
@@ -143,5 +147,7 @@ def escanear_disco_a_json():
 
     print(f"✅ ¡Puente de datos exitoso! {len(estructura_clientes)} clientes y {total_archivos} archivos sincronizados en {destino}")
 
+escanear = escanear_disco_a_json
+
 if __name__ == "__main__":
-    escanear_disco_a_json()
+    escanear()

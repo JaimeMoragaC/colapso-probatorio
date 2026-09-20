@@ -24,13 +24,16 @@ try:
 except ImportError:
     fitz = None
 
-GEMINI_API_KEY = "TU_API_KEY_AQUI_POR_SEGURIDAD"
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 def extraer_caratula_ia(ruta_pdf):
+    if not GEMINI_API_KEY or GEMINI_API_KEY == "TU_API_KEY_AQUI_POR_SEGURIDAD":
+        return None
+
     if not fitz:
         print("   ⚠️ [ERROR] PyMuPDF (fitz) no instalado. No se puede hacer Micro-Auditoría.")
         return None
-        
+
     try:
         doc = fitz.open(ruta_pdf)
         texto = ""
@@ -38,13 +41,13 @@ def extraer_caratula_ia(ruta_pdf):
         for i in range(min(2, doc.page_count)):
             texto += doc[i].get_text("text") + "\n"
         doc.close()
-        
+
         texto_limpio = texto.strip()[:1500]
         if len(texto_limpio) < 50:
             return None
-            
+
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-        
+
         schema = {
             "type": "object",
             "properties": {
@@ -58,7 +61,7 @@ def extraer_caratula_ia(ruta_pdf):
             },
             "required": ["rol_rit", "tribunal", "demandante_querellante", "demandado_imputado", "competencia"]
         }
-        
+
         prompt = f"""
 Eres un oficinista experto del Poder Judicial. Analiza el siguiente texto de la carátula o primeras páginas de un expediente judicial y extrae los datos estructurales solicitados en JSON estricto.
 Si falta un dato, déjalo vacío o nulo, pero asegúrate de extraer el ROL/RIT, las partes y el tribunal.
@@ -66,7 +69,7 @@ Si falta un dato, déjalo vacío o nulo, pero asegúrate de extraer el ROL/RIT, 
 TEXTO:
 {texto_limpio}
 """
-        
+
         payload = {
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {
@@ -76,12 +79,12 @@ TEXTO:
         }
         data = json.dumps(payload).encode('utf-8')
         req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
-        
+
         with urllib.request.urlopen(req, timeout=10) as response:
             res = json.loads(response.read().decode('utf-8'))
             texto_respuesta = res['candidates'][0]['content']['parts'][0]['text']
             return json.loads(texto_respuesta)
-            
+
     except Exception as e:
         print(f"   ⚠️ [IA FALLA] Error al procesar Micro-Auditoría: {e}")
         return None
@@ -184,16 +187,111 @@ def calcular_hash_sha256(ruta_archivo):
             hasher.update(chunk)
     return hasher.hexdigest()
 
+
+def copiar_sin_sobrescribir(origen, destino):
+    # Publica una copia completa sin reemplazar destinos existentes.
+    from tempfile import TemporaryDirectory
+    destino = Path(destino)
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".copia-", dir=destino.parent) as temporal:
+        copia = Path(temporal) / "documento"
+        shutil.copy2(origen, copia)
+        digest = calcular_hash_sha256(copia)
+        candidato = destino
+        intento = 0
+        while True:
+            try:
+                # El enlace publica atómicamente y falla si el nombre ya existe.
+                try:
+                    os.link(copia, candidato)
+                except (PermissionError, OSError) as link_err:
+                    if isinstance(link_err, FileExistsError):
+                        raise
+                    # Si el sistema de archivos no soporta enlaces duros (ej. exFAT, FAT32):
+                    if candidato.exists():
+                        raise FileExistsError()
+                    shutil.copy2(copia, candidato)
+                return candidato, True
+            except FileExistsError:
+                if (not candidato.is_symlink() and candidato.is_file()
+                        and calcular_hash_sha256(candidato) == digest):
+                    return candidato, False
+                intento += 1
+                sufijo = digest[:12] + (f"-{intento}" if intento > 1 else "")
+                candidato = destino.with_name(f"{destino.stem}_{sufijo}{destino.suffix}")
+
+
+def identificar_cliente_y_causa(nombre):
+    nombre = nombre.lower()
+    for cliente in CLIENTES_DB.values():
+        if any(kw in nombre for kw in cliente["keywords"]):
+            causa = next((c for c in cliente["causas"].values()
+                          if any(kw in nombre for kw in c["keywords"])), None)
+            return cliente, causa
+    if any(kw in nombre for kw in ["04-04-2025", "20250727", "medina"]):
+        return CLIENTES_DB["moraga"], CLIENTES_DB["moraga"]["causas"]["1869-2026"]
+    if "optica" in nombre or "welt" in nombre:
+        return CLIENTES_DB["welt"], CLIENTES_DB["welt"]["causas"]["1604-2025"]
+    return None, None
+
+def destino_desconocido(ruta_orig):
+    nombre = ruta_orig.name.lower()
+    if ruta_orig.suffix.lower() == ".pdf":
+        datos = extraer_caratula_ia(ruta_orig)
+        if isinstance(datos, dict) and datos.get("rol_rit") and datos.get("demandante_querellante"):
+            rol = re.sub(r'[^a-zA-Z0-9_-]', '', str(datos["rol_rit"]))
+            demandante = re.sub(r'[^a-zA-Z0-9_ -]', '', str(datos["demandante_querellante"]))
+            demandado = re.sub(r'[^a-zA-Z0-9_ -]', '', str(datos.get("demandado_imputado") or "Desconocido"))
+            if rol and demandante:
+                return DISCO_CASOS_RAIZ / f"[NUEVOS] {demandante}" / f"[{rol}] {demandante} con {demandado}" / "01_Expediente"
+    if any(kw in nombre for kw in ["sentencia", "resolucion", "corte", "juzgado", "demanda", "querella", "absolucion", "alegato"]):
+        return DISCO_CASOS_RAIZ / "_Cuarentena_Para_Revisar_Abogado"
+    return None
+
+def determinar_destino(ruta_orig, cliente, causa):
+    if cliente is None:
+        return destino_desconocido(ruta_orig), False
+    base = DISCO_CASOS_RAIZ / f"[{cliente['rut']}] {cliente['nombre']}"
+    if causa is None:
+        return base / "_Documentos_Generales_Sin_Rol", True
+    categoria = next((cat for kw, cat in CATEGORIAS_PROCESALES.items()
+                      if kw in ruta_orig.name.lower()), "04_Escritos_y_Mero_Tramite")
+    return base / f"[{causa['rol']}] {causa['caratula']}" / categoria, False
+
+def procesar_documento(ruta_orig, hashes_existentes):
+    resultado = {"estado": "omitido", "sin_causa": False, "destino": None, "error": None}
+    try:
+        digest = calcular_hash_sha256(ruta_orig)
+    except OSError as e:
+        return {**resultado, "estado": "error", "error": f"No se pudo calcular el hash: {e}"}
+    if digest in hashes_existentes:
+        return {**resultado, "estado": "duplicado"}
+    try:
+        cliente, causa = identificar_cliente_y_causa(ruta_orig.name)
+        destino, sin_causa = determinar_destino(ruta_orig, cliente, causa)
+        if destino is None:
+            return resultado
+        fecha = datetime.fromtimestamp(ruta_orig.stat().st_mtime).strftime('%Y-%m-%d')
+        nombre = re.sub(r'[^a-zA-Z0-9_.-]', '_', ruta_orig.name)
+        ruta_final, copiado = copiar_sin_sobrescribir(ruta_orig, destino / f"{fecha}_{nombre}")
+        hashes_existentes.add(calcular_hash_sha256(ruta_final))
+        return {**resultado, "estado": "copiado" if copiado else "duplicado",
+                "destino": ruta_final, "sin_causa": sin_causa}
+    except Exception as e:
+        return {**resultado, "estado": "error", "error": str(e)}
+
+
 def clasificar_y_consolidar():
     print("="*80)
     print("⚡ [NIVEL 1] Inicializando Consolidación en Raíz:", DISCO_CASOS_RAIZ)
     print("="*80)
     DISCO_CASOS_RAIZ.mkdir(parents=True, exist_ok=True)
-    
+
     hashes_existentes = set()
     archivos_procesados = 0
     archivos_duplicados = 0
     archivos_sin_causa = 0
+    resumen = {"copiado": 0, "duplicado": 0, "omitido": 0, "error": 0}
 
     # 1. Mapear hashes de los archivos que YA están en Casos2023 para evitar duplicarlos
     for root, _, files in os.walk(DISCO_CASOS_RAIZ):
@@ -202,8 +300,8 @@ def clasificar_y_consolidar():
             if ruta_comp.is_file():
                 try:
                     hashes_existentes.add(calcular_hash_sha256(ruta_comp))
-                except Exception:
-                    pass
+                except OSError as e:
+                    print(f"   ⚠️ No se pudo indexar el hash de {ruta_comp}: {e}")
 
     # 2. Aspirar archivos de las carpetas dispersas (Descargas, colapso-probatorio, etc.)
     carpetas_a_procesar = [p for p in CARPETAS_ASPIRAR if p.exists()]
@@ -211,8 +309,8 @@ def clasificar_y_consolidar():
     for carpeta_origen in carpetas_a_procesar:
         print(f"\n🌪️ [NIVEL 2] Aspirando y escaneando carpeta: {carpeta_origen}")
         for root, _, files in os.walk(carpeta_origen):
-            # No escanear carpetas de nodo, git o nuestra raíz de destino
-            if any(ign in str(root) for ign in ["node_modules", ".git", "Casos2023", "LexControl-"]):
+            # No escanear carpetas de nodo, git, compilación o nuestra raíz de destino
+            if any(ign in str(root) for ign in ["node_modules", ".git", "Casos2023", "LexControl-", ".cache", ".cargo", "target", ".vscode", "__pycache__", ".venv"]):
                 continue
 
             for file in files:
@@ -224,106 +322,27 @@ def clasificar_y_consolidar():
                 if not ruta_orig.is_file():
                     continue
 
-                nombre_lower = file.lower()
+                resultado = procesar_documento(ruta_orig, hashes_existentes)
 
-                # [NIVEL 4] Deduplicación: Si es idéntico a uno ya almacenado, se omite
-                try:
-                    file_hash = calcular_hash_sha256(ruta_orig)
-                    if file_hash in hashes_existentes:
-                        print(f"   🗑️ [DUPLICADO IGNORADO] '{file}' ya está archivado en Casos2023 (Hash idéntico).")
-                        archivos_duplicados += 1
-                        continue
-                    hashes_existentes.add(file_hash)
-                except Exception:
-                    pass
 
-                # Identificar Cliente y Causa en nuestra base de conocimiento
-                cliente_encontrado = None
-                causa_encontrada = None
-
-                for cl_key, cl_info in CLIENTES_DB.items():
-                    if any(kw in nombre_lower for kw in cl_info["keywords"]):
-                        cliente_encontrado = cl_info
-                        for c_key, c_info in cl_info["causas"].items():
-                            if any(ckw in nombre_lower for ckw in c_info["keywords"]):
-                                causa_encontrada = c_info
-                                break
-                        if causa_encontrada or cliente_encontrado:
-                            break
-
-                # Casos especiales de nombres cifrados o escaneos
-                if not cliente_encontrado:
-                    if any(sp in nombre_lower for sp in ["04-04-2025", "20250727", "medina"]):
-                        cliente_encontrado = CLIENTES_DB["moraga"]
-                        causa_encontrada = CLIENTES_DB["moraga"]["causas"]["1869-2026"]
-                    elif "optica" in nombre_lower or "welt" in nombre_lower:
-                        cliente_encontrado = CLIENTES_DB["welt"]
-                        causa_encontrada = CLIENTES_DB["welt"]["causas"]["1604-2025"]
-
-                # [NIVEL 3 y 5] Determinar Ruta Destino
-                if cliente_encontrado and causa_encontrada:
-                    # Nivel 3.B: Causa Específica
-                    cat_proc = "04_Escritos_y_Mero_Tramite"
-                    for kw, cat in CATEGORIAS_PROCESALES.items():
-                        if kw in nombre_lower:
-                            cat_proc = cat
-                            break
-                    ruta_destino = DISCO_CASOS_RAIZ / f"[{cliente_encontrado['rut']}] {cliente_encontrado['nombre']}" / f"[{causa_encontrada['rol']}] {causa_encontrada['caratula']}" / cat_proc
-                elif cliente_encontrado and not causa_encontrada:
-                    # Nivel 3.C: [TU PROPUESTA BRILLANTE] Bandeja General de Cliente sin Rol Específico
-                    ruta_destino = DISCO_CASOS_RAIZ / f"[{cliente_encontrado['rut']}] {cliente_encontrado['nombre']}" / "_Documentos_Generales_Sin_Rol"
-                    archivos_sin_causa += 1
-                else:
-                    # Fallback: Usar IA de Micro-Auditoría para Extraer Datos si es un PDF judicial desconocido
-                    if file.lower().endswith('.pdf'):
-                        print(f"   🤖 [IA ACTIVA] Documento desconocido. Iniciando Micro-Auditoría de Carátula: {file}")
-                        datos_ia = extraer_caratula_ia(ruta_orig)
-                        if datos_ia and datos_ia.get("rol_rit") and datos_ia.get("demandante_querellante"):
-                            # Limpiar strings para carpetas
-                            rol_limpio = re.sub(r'[^a-zA-Z0-9_-]', '', datos_ia["rol_rit"])
-                            dem_limpio = re.sub(r'[^a-zA-Z0-9_ -]', '', datos_ia["demandante_querellante"])
-                            def_limpio = re.sub(r'[^a-zA-Z0-9_ -]', '', datos_ia.get("demandado_imputado", "Desconocido"))
-                            
-                            caratula_ia = f"{dem_limpio} con {def_limpio}".strip()
-                            # Crear carpeta en la nueva jerarquía de "NUEVOS"
-                            cat_proc = "01_Expediente"
-                            ruta_destino = DISCO_CASOS_RAIZ / f"[NUEVOS] {dem_limpio}" / f"[{rol_limpio}] {caratula_ia}" / cat_proc
-                            print(f"      ✨ [IA ÉXITO] Identificado: ROL {rol_limpio} - {caratula_ia}")
-                        else:
-                            # Si la IA falla o no encuentra el ROL, a cuarentena
-                            if any(jk in nombre_lower for jk in ["sentencia", "resolucion", "corte", "juzgado", "demanda", "querella", "absolucion", "alegato"]):
-                                ruta_destino = DISCO_CASOS_RAIZ / "_Cuarentena_Para_Revisar_Abogado"
-                            else:
-                                continue # No es legal
-                    else:
-                        if any(jk in nombre_lower for jk in ["sentencia", "resolucion", "corte", "juzgado", "demanda", "querella", "absolucion", "alegato"]):
-                            ruta_destino = DISCO_CASOS_RAIZ / "_Cuarentena_Para_Revisar_Abogado"
-                        else:
-                            continue # No es un documento legal de nuestros clientes
-
-                ruta_destino.mkdir(parents=True, exist_ok=True)
-
-                # Renombrar estandarizado
-                fecha_mtime = datetime.fromtimestamp(ruta_orig.stat().st_mtime).strftime('%Y-%m-%d')
-                nombre_limpio = re.sub(r'[^a-zA-Z0-9_.-]', '_', file)
-                nuevo_nombre = f"{fecha_mtime}_{nombre_limpio}"
-                ruta_final_archivo = ruta_destino / nuevo_nombre
-
-                # Copiar archivo a la estructura consolidada
-                try:
-                    shutil.copy2(ruta_orig, ruta_final_archivo)
-                    print(f"   ✅ [CLASIFICADO] {file} \n      --> {ruta_final_archivo.relative_to(DISCO_CASOS_RAIZ)}")
+                estado = resultado["estado"]
+                resumen[estado] += 1
+                if estado == "copiado":
                     archivos_procesados += 1
-                except Exception as e:
-                    print(f"   ❌ Error copiando {file}: {e}")
+                    archivos_sin_causa += int(resultado["sin_causa"])
+                    print(f"   ✅ [CLASIFICADO] {file} --> {resultado['destino']}")
+                elif estado == "duplicado":
+                    archivos_duplicados += 1
+                elif estado == "error":
+                    print(f"   ❌ Error procesando {file}: {resultado['error']}")
 
     print("\n" + "="*80)
-    print("🎉 ¡ORDENAMIENTO FORENSE DE 5 NIVELES FINALIZADO CON ÉXITO!")
+    print(f"Ordenamiento finalizado: {resumen}")
     print(f"📂 Raíz Consolidada en : {DISCO_CASOS_RAIZ}")
     print(f"✅ Archivos Clasificados y Trasladados a Expedientes: {archivos_procesados - archivos_sin_causa}")
     print(f"🗂️ Archivos en Bandeja General de Cliente (Sin Rol): {archivos_sin_causa}")
     print(f"🗑️ Duplicados Exactos Ignorados/Deduplicados       : {archivos_duplicados}")
     print("="*80)
-
+    return resumen
 if __name__ == "__main__":
     clasificar_y_consolidar()

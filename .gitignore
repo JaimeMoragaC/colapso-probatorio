@@ -23,3 +23,13 @@ fe_ciega*.txt
 
 # Artefactos de build de Rust (PoC del Anexo E)
 anexo_e_poc/target/
+
+# Documentos de clientes (datos personales reales, nunca al repositorio)
+casos-zunilda/
+pjud_cookies.json
+.pjud_config.json
+.motor_ojv.lock
+worker_ojv.log
+.vscode/
+graphify-out/
+ojv_landing.png
